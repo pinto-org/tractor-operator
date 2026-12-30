@@ -2,11 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ethers } from "ethers";
 import { BLUEPRINTS, blueprintInterface, decodeOrder } from "../src/blueprints";
+import {
+	encodeExecution,
+	type FieldPlots,
+	listPlots,
+	MAX_LISTED_PLOTS,
+} from "../src/harvest";
 import { selectCandidates } from "../src/operator";
 import {
 	type ApiOrder,
 	fromApiOrder,
 	fromEvent,
+	readOrders,
 	tractorInterface,
 } from "../src/orders";
 import {
@@ -172,15 +179,141 @@ test("Convert Up and Mow, Plant and Harvest orders are decoded", () => {
 	);
 	assert.equal(
 		mow?.summary,
-		"Mow, Plant and Harvest, minMowAmount 5, minPlantAmount 6, 2 Field(s)",
+		"Mow for 0.000001 Pinto, Plant for 0.000002 Pinto, Harvest for 0.000003 Pinto",
 	);
 	assert.deepEqual(mow?.whitelistedOperators, [OTHER]);
-	assert.deepEqual(mow?.tips, {
-		base: 200_000n,
-		mow: 1n,
-		plant: 2n,
-		harvest: 3n,
-	});
+	assert.deepEqual(mow?.tips, { mow: 1n, plant: 2n, harvest: 3n });
+	assert.deepEqual(mow?.harvests, [
+		{ fieldId: 0n, minimum: 1n },
+		{ fieldId: 1n, minimum: 2n },
+	]);
+});
+
+const mowPlantHarvest = (
+	minMowAmount: bigint,
+	minPlantAmount: bigint,
+	fields: [fieldId: number, minimum: bigint][],
+) =>
+	call("mowPlantHarvestBlueprint", [
+		[minMowAmount, 0, minPlantAmount, fields, [0], 3, 4],
+		[opParams(), 1_000_000n, 2_000_000n, 3_000_000n],
+	]);
+
+test("only the actions that an order can perform are shown", () => {
+	const never = ethers.MaxUint256;
+	const decode = (...args: Parameters<typeof mowPlantHarvest>) =>
+		decodeOrder(wrap([MOW_PLANT_HARVEST, mowPlantHarvest(...args)]));
+	assert.equal(decode(1n, never, [])?.summary, "Mow for 1.0 Pinto");
+	assert.equal(decode(never, 1n, [])?.summary, "Plant for 2.0 Pinto");
+	const harvest = decode(never, never, [
+		[0, 5n],
+		[0, 7n],
+		[0, 6n],
+	]);
+	assert.equal(harvest?.summary, "Harvest for 3.0 Pinto");
+	// The Blueprint uses the highest minimum as well
+	assert.deepEqual(harvest?.harvests, [{ fieldId: 0n, minimum: 7n }]);
+});
+
+test("orders that cannot be read are skipped", () => {
+	const data = mowPlantHarvest(1n, 1n, [[0, 1n]]);
+	for (let start = 10; start < data.length; start += 64) {
+		const broken = `${data.slice(0, start)}${"f".repeat(64)}${data.slice(start + 64)}`;
+		assert.doesNotThrow(() => decodeOrder(wrap([MOW_PLANT_HARVEST, broken])));
+	}
+	const order = publishedOrder as ApiOrder;
+	const unreadable = { ...order, startTime: "" };
+	assert.deepEqual(readOrders([unreadable, order]), [fromApiOrder(order)]);
+});
+
+const field = (
+	count: number,
+	{ harvestable = count, minimum = 0n, fieldId = 0n } = {},
+): FieldPlots => ({
+	fieldId,
+	minimum,
+	// Plots of 1, 2, 3... Pods, 1000 Pods apart
+	plots: Array.from({ length: count }, (_, i) => ({
+		index: BigInt(i) * 1000n,
+		pods: BigInt(i) + 1n,
+	})),
+	harvestableIndex: BigInt(harvestable) * 1000n,
+});
+const listed = (fields: FieldPlots[]) =>
+	listPlots(fields).map(({ key, value }) => ({
+		key,
+		plots: [
+			...ethers.AbiCoder.defaultAbiCoder().decode(["uint256[]"], value)[0],
+		],
+	}));
+// HARVEST_DATA_KEY of the deployed Blueprint
+const HARVEST_DATA_KEY =
+	0x57c0c06c01076b3dedd361eef555163669978891b716ce6c5ef1355fc8ab5a36n;
+
+test("Plots are only listed when the Blueprint does not find them itself", () => {
+	assert.deepEqual(listed([]), []);
+	assert.deepEqual(listed([field(50)]), []);
+	assert.deepEqual(listed([field(500, { harvestable: 50 })]), []);
+	assert.deepEqual(listed([field(501, { harvestable: 0 })]), []);
+
+	const [many] = listed([field(51)]);
+	assert.equal(many.key, HARVEST_DATA_KEY);
+	assert.equal(many.plots.length, 51);
+	// Many Plots, of which two are harvestable
+	assert.deepEqual(listed([field(501, { harvestable: 2 })]), [
+		{ key: HARVEST_DATA_KEY, plots: [1000n, 0n] },
+	]);
+});
+
+test("the limit of harvestable Plots is shared between the Fields", () => {
+	const second = field(20, { fieldId: 1n });
+	assert.deepEqual(listed([field(30), second]), []);
+	assert.deepEqual(
+		listed([field(31), second]).map(({ key }) => key),
+		[HARVEST_DATA_KEY + 1n],
+	);
+	// A Field below its minimum is not harvested and does not count
+	assert.deepEqual(listed([field(31, { minimum: 10_000n }), second]), []);
+});
+
+test("the largest Plots are listed first, and only if they reach the minimum", () => {
+	const count = MAX_LISTED_PLOTS + 10;
+	const [{ plots }] = listed([field(count)]);
+	assert.equal(plots.length, MAX_LISTED_PLOTS);
+	assert.equal(plots[0], BigInt(count - 1) * 1000n);
+	assert.equal(plots[plots.length - 1], 10_000n);
+
+	// 11 + 12 + ... + 160
+	const total = BigInt(((count + 11) * MAX_LISTED_PLOTS) / 2);
+	assert.equal(listed([field(count, { minimum: total })]).length, 1);
+	assert.equal(listed([field(count, { minimum: total + 1n })]).length, 0);
+});
+
+test("only the harvestable Pods of a Plot count", () => {
+	const partly = {
+		...field(51),
+		plots: field(51).plots.map(({ index }) => ({ index, pods: 1000n })),
+		harvestableIndex: 50_001n,
+	};
+	const minimum = 50_001n;
+	assert.equal(listed([{ ...partly, minimum }]).length, 1);
+	assert.equal(listed([{ ...partly, minimum: minimum + 1n }]).length, 0);
+});
+
+test("an execution with a list of Plots uses tractorDynamicData", () => {
+	const requisition = fromApiOrder(publishedOrder as ApiOrder);
+	const parse = (data: string) => tractorInterface.parseTransaction({ data });
+	const plain = parse(encodeExecution(requisition, []));
+	assert.equal(plain?.name, "tractor");
+	assert.equal(plain?.args[1], "0x");
+
+	const lists = listPlots([field(51)]);
+	const call = parse(encodeExecution(requisition, lists));
+	assert.equal(call?.selector, "0xcbffb884");
+	assert.equal(call?.args[1], "0x");
+	assert.deepEqual(call?.args[2].toArray(true), [
+		[lists[0].key, lists[0].value],
+	]);
 });
 
 test("orders for unknown contracts or with several Blueprint calls are skipped", () => {

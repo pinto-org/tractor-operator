@@ -1,5 +1,6 @@
 import type { ethers } from "ethers";
 import { type DecodedOrder, decodeOrder } from "./blueprints";
+import { getExecution } from "./harvest";
 import { isActive, type Requisition } from "./orders";
 import { type MarketData, type Simulation, simulate } from "./simulation";
 
@@ -41,15 +42,22 @@ export async function simulateAll(
 	const results: (Candidate & { result: Simulation })[] = [];
 	for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
 		const batch = candidates.slice(i, i + BATCH_SIZE).map(async (candidate) => {
-			const result = await simulate(
+			const { requisition, order } = candidate;
+			const result = await getExecution(
 				provider,
-				candidate.requisition,
-				operator,
+				requisition,
+				order,
 				protocolAddress,
-				market,
-			).catch(
-				(error): Simulation => ({ success: false, error: errorMessage(error) }),
-			);
+			)
+				.then((data) =>
+					simulate(provider, data, operator, protocolAddress, market),
+				)
+				.catch(
+					(error): Simulation => ({
+						success: false,
+						error: errorMessage(error),
+					}),
+				);
 			return { ...candidate, result };
 		});
 		results.push(...(await Promise.all(batch)));

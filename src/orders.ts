@@ -8,6 +8,9 @@ const requisitionType =
 
 export const tractorInterface = new ethers.Interface([
 	`function tractor(${requisitionType}, bytes operatorData) payable returns (bytes[] results)`,
+	`function tractorDynamicData(${requisitionType}, bytes operatorData, (uint256 key, bytes value)[] operatorDynamicData) payable returns (bytes[] results)`,
+	"function getPlotsFromAccount(address account, uint256 fieldId) view returns ((uint256 index, uint256 pods)[] plots)",
+	"function harvestableIndex(uint256 fieldId) view returns (uint256)",
 	`event PublishRequisition(${requisitionType})`,
 	"event CancelBlueprint(bytes32 indexed blueprintHash)",
 	"event InternalBalanceChanged(address indexed account, address indexed token, int256 delta)",
@@ -78,8 +81,20 @@ export async function loadOrdersFromApi(
 		}
 		const page = ((await response.json()) as { orders: ApiOrder[] }).orders;
 		orders.push(...page);
-		if (page.length < limit) return orders.map(fromApiOrder);
+		if (page.length < limit) return readOrders(orders);
 	}
+}
+
+/** Leaves out orders that cannot be read, so that they do not keep the others from being executed */
+export function readOrders(orders: ApiOrder[]): Requisition[] {
+	return orders.flatMap((order) => {
+		try {
+			return [fromApiOrder(order)];
+		} catch {
+			console.error(`${order.blueprintHash}: the order cannot be read`);
+			return [];
+		}
+	});
 }
 
 /** Loads all orders that were not cancelled from the events of the protocol */

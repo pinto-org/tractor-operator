@@ -1,5 +1,5 @@
 import { ethers } from "ethers";
-import { type Requisition, tractorInterface } from "./orders";
+import { tractorInterface } from "./orders";
 
 export const PINTO_ADDRESS = "0xb170000aeeFa790fa61D6e837d1035906839a3c8";
 
@@ -106,18 +106,14 @@ export type Simulation =
 	| { success: false; error: string }
 	| { success: true; gasUsed: bigint; reward: bigint; profitUsd: number };
 
-/** Simulates the execution of an order by the operator on the latest block, without sending a transaction */
+/** Simulates an execution by the operator on the latest block, without sending a transaction */
 export async function simulate(
 	provider: ethers.JsonRpcProvider,
-	requisition: Requisition,
+	data: string,
 	operator: string,
 	protocolAddress: string,
 	market: MarketData,
 ): Promise<Simulation> {
-	const data = tractorInterface.encodeFunctionData("tractor", [
-		requisition,
-		"0x",
-	]);
 	const oracle = new ethers.Contract(
 		GAS_PRICE_ORACLE_ADDRESS,
 		[

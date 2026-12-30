@@ -19,7 +19,15 @@ const words = (...values: bigint[]) =>
 		values,
 	);
 
-async function runBot(rewards: bigint[], env: Record<string, string>) {
+async function runBot(
+	rewards: bigint[],
+	env: Record<string, string>,
+	{
+		reverts = false,
+		apiAnswers = Number.POSITIVE_INFINITY,
+		until = /^0 orders can be executed|not sent|confirmed in block|Error in monitoring|required|must be/m,
+	} = {},
+) {
 	const wallet = ethers.Wallet.createRandom();
 	const sent: ethers.Transaction[] = [];
 	const block = {
@@ -94,7 +102,7 @@ async function runBot(rewards: bigint[], env: Record<string, string>) {
 					effectiveGasPrice: "0x1",
 					logsBloom: "0x",
 					logs: [],
-					status: "0x1",
+					status: reverts ? "0x0" : "0x1",
 					type: "0x2",
 				};
 		}
@@ -110,6 +118,10 @@ async function runBot(rewards: bigint[], env: Record<string, string>) {
 			id,
 			result: rpc(method, params),
 		});
+		if (request.url === "/tractor/orders" && apiAnswers-- <= 0) {
+			response.writeHead(503).end();
+			return;
+		}
 		response.setHeader("Content-Type", "application/json");
 		response.end(
 			JSON.stringify(
@@ -143,11 +155,9 @@ async function runBot(rewards: bigint[], env: Record<string, string>) {
 	let output = "";
 	try {
 		await new Promise<void>((resolve, reject) => {
-			const done =
-				/^0 orders can be executed|not sent|confirmed in block|Error in monitoring|required|must be/m;
 			const read = (chunk: Buffer) => {
 				output += chunk;
-				if (done.test(output)) resolve();
+				if (until.test(output)) resolve();
 			};
 			bot.stdout.on("data", read);
 			bot.stderr.on("data", read);
@@ -203,4 +213,31 @@ test("no transaction is sent when the profit is gone in the last simulation", as
 	});
 	assert.match(output, /not sent\. ✅ reward 0\.0 Pinto/);
 	assert.equal(sent.length, 0);
+});
+
+test("the gas limit leaves room for changes until the transaction is included", async () => {
+	const { sent } = await runBot([500_000n], { EXECUTION_MODE: "execute" });
+	assert.equal(sent[0].gasLimit, 3_720_000n);
+	assert.equal(sent[0].nonce, 0);
+});
+
+test("an order is not sent again right after its transaction failed", async () => {
+	const { sent, output } = await runBot(
+		[500_000n],
+		{ EXECUTION_MODE: "execute", CHECK_INTERVAL: "10" },
+		{ reverts: true },
+	);
+	assert.match(output, /not sent, its last transaction failed/);
+	assert.equal(sent.length, 1);
+});
+
+test("the last orders are used while the API does not answer", async () => {
+	// Only the first check gets an answer from the API
+	await runBot(
+		[500_000n],
+		{ CHECK_INTERVAL: "10" },
+		{ apiAnswers: 1, until: /using the last ones[^]*not sent in preview/ },
+	);
+	const failing = await runBot([0n], {}, { apiAnswers: 0 });
+	assert.match(failing.output, /Error in monitoring cycle: The Pinto API/);
 });

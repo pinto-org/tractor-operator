@@ -1,6 +1,7 @@
 import { ethers } from "ethers";
 import * as dotenv from "dotenv";
 import { BLUEPRINTS } from "./blueprints";
+import { getExecution } from "./harvest";
 import {
 	type Candidate,
 	errorMessage,
@@ -10,7 +11,7 @@ import {
 import {
 	loadOrdersFromApi,
 	loadOrdersFromChain,
-	tractorInterface,
+	type Requisition,
 } from "./orders";
 import { getMarketData, type Simulation, simulate } from "./simulation";
 
@@ -64,7 +65,10 @@ if (execute && !PRIVATE_KEY) {
 	fail("PRIVATE_KEY is required in .env file to execute orders");
 }
 
-const provider = new ethers.JsonRpcProvider(RPC_URL);
+const rpc = new ethers.FetchRequest(RPC_URL);
+// A request without an answer must not stop the bot for long: a Mow is only possible for five minutes
+rpc.timeout = 60_000;
+const provider = new ethers.JsonRpcProvider(rpc);
 const wallet = PRIVATE_KEY ? new ethers.Wallet(PRIVATE_KEY, provider) : null;
 const operator =
 	wallet?.address ??
@@ -77,6 +81,18 @@ const operator =
 const blueprints = { ...BLUEPRINTS };
 for (const address of EXTRA_BLUEPRINTS) blueprints[address] ??= "Extra";
 
+// Gas limit of a transaction on Base
+const MAX_TRANSACTION_GAS = 16_777_216n;
+// Time for which an order is skipped after its transaction failed, in milliseconds
+const RETRY_DELAY = 10 * 60_000;
+
+let lastOrders: Requisition[] = [];
+// Last transaction that was sent. It can still be waiting when the network fee went up.
+let lastTransaction: ethers.TransactionResponse | null = null;
+// Nonce after the last confirmed transaction. The RPC can be slightly behind.
+let nextNonce = 0;
+const retryAfter = new Map<string, number>();
+
 function describeResult(result: Simulation): string {
 	if (!result.success) return `❌ ${result.error}`;
 	return `✅ reward ${ethers.formatUnits(result.reward, 6)} Pinto, gas ${result.gasUsed}, estimated profit $${result.profitUsd.toFixed(6)}`;
@@ -88,12 +104,26 @@ function isProfitable(
 	return result.success && result.profitUsd >= MIN_PROFIT_USD;
 }
 
+// Loads the orders, or uses the ones from before while they cannot be loaded
+async function loadOrders(): Promise<Requisition[]> {
+	try {
+		lastOrders =
+			ORDER_SOURCE === "api"
+				? await loadOrdersFromApi(API_URL)
+				: await loadOrdersFromChain(provider, PROTOCOL_ADDRESS);
+	} catch (error) {
+		if (lastOrders.length === 0) throw error;
+		console.error(
+			`Could not load the orders, using the last ones: ${errorMessage(error)}`,
+		);
+	}
+	return lastOrders;
+}
+
 // Finds the orders that can be executed with a profit, the most profitable first
 async function findProfitableOrders(): Promise<Candidate[]> {
 	const [requisitions, market, block] = await Promise.all([
-		ORDER_SOURCE === "api"
-			? loadOrdersFromApi(API_URL)
-			: loadOrdersFromChain(provider, PROTOCOL_ADDRESS),
+		loadOrders(),
 		getMarketData(provider),
 		provider.getBlock("latest"),
 	]);
@@ -129,17 +159,37 @@ async function findProfitableOrders(): Promise<Candidate[]> {
 }
 
 // Executes the order, unless it fails or is no longer profitable in a simulation right before
-async function executeOrder({ requisition }: Candidate): Promise<void> {
+async function executeOrder({ requisition, order }: Candidate): Promise<void> {
 	const hash = requisition.blueprintHash;
 	if (!execute || !wallet) {
 		console.log(`${hash}: not sent in preview mode`);
 		return;
 	}
+	if ((retryAfter.get(hash) ?? 0) > Date.now()) {
+		console.log(`${hash}: not sent, its last transaction failed`);
+		return;
+	}
 
-	const market = await getMarketData(provider);
+	const [market, transactionCount, data] = await Promise.all([
+		getMarketData(provider),
+		provider.getTransactionCount(operator, "latest"),
+		getExecution(provider, requisition, order, PROTOCOL_ADDRESS),
+	]);
+	const nonce = Math.max(transactionCount, nextNonce);
+	if (lastTransaction?.nonce === nonce) {
+		// It was not confirmed. This one takes its place, for which it has to pay at least 10% more.
+		market.gasPrice = replacementFee(
+			market.gasPrice,
+			lastTransaction.maxFeePerGas,
+		);
+		market.priorityFee = replacementFee(
+			market.priorityFee,
+			lastTransaction.maxPriorityFeePerGas,
+		);
+	}
 	const result = await simulate(
 		provider,
-		requisition,
+		data,
 		operator,
 		PROTOCOL_ADDRESS,
 		market,
@@ -149,18 +199,34 @@ async function executeOrder({ requisition }: Candidate): Promise<void> {
 		return;
 	}
 
-	const contract = new ethers.Contract(
-		PROTOCOL_ADDRESS,
-		tractorInterface,
-		wallet,
-	);
-	const tx = await contract.tractor(requisition, "0x", {
+	const call = { from: operator, to: PROTOCOL_ADDRESS, data };
+	// "latest" leaves out a transaction that is still waiting. This one takes its place.
+	const estimate = await provider.send("eth_estimateGas", [call, "latest"]);
+	// The state can change until the transaction is included. Unused gas is not paid.
+	const gas = (BigInt(estimate) * 12n) / 10n;
+	const tx = await wallet.sendTransaction({
+		...call,
+		nonce,
+		gasLimit: gas < MAX_TRANSACTION_GAS ? gas : MAX_TRANSACTION_GAS,
 		maxFeePerGas: market.gasPrice,
 		maxPriorityFeePerGas: market.priorityFee,
 	});
+	lastTransaction = tx;
 	console.log(`${hash}: submitted in ${tx.hash}`);
-	const receipt = await tx.wait(1, 60_000);
-	console.log(`${hash}: confirmed in block ${receipt.blockNumber}`);
+	const receipt = await tx.wait(1, 60_000).catch((error) => {
+		if (ethers.isError(error, "CALL_EXCEPTION")) {
+			retryAfter.set(hash, Date.now() + RETRY_DELAY);
+			nextNonce = tx.nonce + 1;
+		}
+		throw error;
+	});
+	nextNonce = tx.nonce + 1;
+	console.log(`${hash}: confirmed in block ${receipt?.blockNumber}`);
+}
+
+function replacementFee(fee: bigint, previous: bigint | null): bigint {
+	const lowest = ((previous ?? 0n) * 9n) / 8n + 1n;
+	return fee > lowest ? fee : lowest;
 }
 
 // Main monitoring function

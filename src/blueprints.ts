@@ -37,6 +37,12 @@ export const blueprintInterface = new ethers.Interface([
 	`function mowPlantHarvestBlueprint(((uint256 minMowAmount, uint256 minTwaDeltaB, uint256 minPlantAmount, (uint256 fieldId, uint256 minHarvestAmount)[] fieldHarvestConfigs, uint8[] sourceTokenIndices, uint256 maxGrownStalkPerBdv, uint256 slippageRatio) mowPlantHarvestParams, (${opParams} baseOpParams, int256 mowTipAmount, int256 plantTipAmount, int256 harvestTipAmount) opParams) params) payable`,
 ]);
 
+/** A Field to harvest, with the lowest amount of Pods for which the order harvests */
+export interface HarvestConfig {
+	fieldId: bigint;
+	minimum: bigint;
+}
+
 export interface DecodedOrder {
 	/** Blueprint contract that the order calls */
 	target: string;
@@ -45,8 +51,28 @@ export interface DecodedOrder {
 	whitelistedOperators: string[];
 	/** Tips offered to the operator, in Pinto (6 decimals) */
 	tips: Record<string, bigint>;
+	/** Fields that the order harvests */
+	harvests: HarvestConfig[];
 	/** Conditions worth showing in the log */
 	summary: string;
+}
+
+// Minimum of an action that the publisher did not select
+const NEVER = ethers.MaxUint256;
+
+/** Like the Blueprint, keeps the highest minimum of a Field that is listed more than once */
+function harvestConfigs(
+	configs: { fieldId: bigint; minHarvestAmount: bigint }[],
+): HarvestConfig[] {
+	const minimums = new Map<bigint, bigint>();
+	for (const { fieldId, minHarvestAmount } of configs) {
+		const current = minimums.get(fieldId) ?? 0n;
+		minimums.set(
+			fieldId,
+			minHarvestAmount > current ? minHarvestAmount : current,
+		);
+	}
+	return [...minimums].map(([fieldId, minimum]) => ({ fieldId, minimum }));
 }
 
 const pinto = (amount: bigint) => `${ethers.formatUnits(amount, 6)} Pinto`;
@@ -54,19 +80,29 @@ const pinto = (amount: bigint) => `${ethers.formatUnits(amount, 6)} Pinto`;
 function describe(
 	functionName: string,
 	args: ethers.Result,
-): Pick<DecodedOrder, "whitelistedOperators" | "tips" | "summary"> {
+): Pick<
+	DecodedOrder,
+	"whitelistedOperators" | "tips" | "harvests" | "summary"
+> {
 	if (functionName === "mowPlantHarvestBlueprint") {
 		const { mowPlantHarvestParams: p, opParams: op } = args;
+		const harvests = harvestConfigs(p.fieldHarvestConfigs);
+		const actions = [
+			p.minMowAmount < NEVER && `Mow for ${pinto(op.mowTipAmount)}`,
+			p.minPlantAmount < NEVER && `Plant for ${pinto(op.plantTipAmount)}`,
+			harvests.some(({ minimum }) => minimum < NEVER) &&
+				`Harvest for ${pinto(op.harvestTipAmount)}`,
+		];
 		return {
 			whitelistedOperators: [...op.baseOpParams.whitelistedOperators],
-			// Paid for the actions that an execution performs
+			// Paid for the actions that an execution performs. The Blueprint does not use operatorTipAmount.
 			tips: {
-				base: op.baseOpParams.operatorTipAmount,
 				mow: op.mowTipAmount,
 				plant: op.plantTipAmount,
 				harvest: op.harvestTipAmount,
 			},
-			summary: `Mow, Plant and Harvest, minMowAmount ${p.minMowAmount}, minPlantAmount ${p.minPlantAmount}, ${p.fieldHarvestConfigs.length} Field(s)`,
+			harvests,
+			summary: actions.filter(Boolean).join(", "),
 		};
 	}
 
@@ -74,6 +110,7 @@ function describe(
 	const operator = {
 		whitelistedOperators: [...params.opParams.whitelistedOperators],
 		tips: { base: params.opParams.operatorTipAmount },
+		harvests: [],
 	};
 	if (functionName === "convertUpBlueprint") {
 		const p = params.convertUpParams;
@@ -95,11 +132,23 @@ function describe(
 
 /**
  * Finds the Blueprint call in the data of an order. Returns null unless the order calls exactly one of the
- * given Blueprints, through one of its known functions.
+ * given Blueprints, through one of its known functions, with data that can be read.
  */
 export function decodeOrder(
 	data: string,
 	blueprints: Record<string, string> = BLUEPRINTS,
+): DecodedOrder | null {
+	try {
+		return findOrder(data, blueprints);
+	} catch {
+		// ethers only reports values that it could not decode when they are read
+		return null;
+	}
+}
+
+function findOrder(
+	data: string,
+	blueprints: Record<string, string>,
 ): DecodedOrder | null {
 	const farm = parse(farmInterface, data);
 	if (farm?.name !== "advancedFarm") return null;
